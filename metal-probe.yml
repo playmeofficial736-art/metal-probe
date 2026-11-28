@@ -1,0 +1,117 @@
+# 
+name: Apple Metal GPU Probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  metal-test:
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Check macOS and Metal
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Create Metal GPU probe
+        run: |
+          cat > /tmp/MetalProbe.swift <<'SWIFT'
+          import Foundation
+          import Metal
+          import Darwin
+
+          print("=== APPLE METAL GPU PROBE ===")
+
+          guard let device = MTLCreateSystemDefaultDevice() else {
+              print("RESULT: NO METAL GPU DEVICE")
+              exit(2)
+          }
+
+          print("GPU DEVICE: \(device.name)")
+          print("LOW POWER: \(device.isLowPower)")
+          print("HEADLESS: \(device.isHeadless)")
+
+          let count = 64
+          let source = """
+          #include <metal_stdlib>
+          using namespace metal;
+
+          kernel void probe(
+              device uint *output [[buffer(0)]],
+              uint id [[thread_position_in_grid]]
+          ) {
+              output[id] = id * 3 + 7;
+          }
+          """
+
+          do {
+              let library = try device.makeLibrary(source: source, options: nil)
+              guard let function = library.makeFunction(name: "probe") else {
+                  fatalError("Kernel function missing")
+              }
+
+              let pipeline = try device.makeComputePipelineState(function: function)
+              guard let queue = device.makeCommandQueue(),
+                    let buffer = device.makeBuffer(
+                        length: count * MemoryLayout<UInt32>.stride,
+                        options: .storageModeShared
+                    ) else {
+                  fatalError("Could not allocate Metal resources")
+              }
+
+              guard let command = queue.makeCommandBuffer(),
+                    let encoder = command.makeComputeCommandEncoder() else {
+                  fatalError("Could not create command encoder")
+              }
+
+              encoder.setComputePipelineState(pipeline)
+              encoder.setBuffer(buffer, offset: 0, index: 0)
+
+              let threads = MTLSize(width: count, height: 1, depth: 1)
+              let group = MTLSize(
+                  width: min(count, pipeline.maxTotalThreadsPerThreadgroup),
+                  height: 1,
+                  depth: 1
+              )
+
+              encoder.dispatchThreads(threads, threadsPerThreadgroup: group)
+              encoder.endEncoding()
+
+              command.commit()
+              command.waitUntilCompleted()
+
+              guard command.status == .completed else {
+                  fatalError("GPU command failed: \(String(describing: command.error))")
+              }
+
+              let values = buffer.contents().bindMemory(
+                  to: UInt32.self,
+                  capacity: count
+              )
+
+              for i in 0..<count {
+                  let expected = UInt32(i * 3 + 7)
+                  guard values[i] == expected else {
+                      fatalError("Mismatch at \(i): got \(values[i]), expected \(expected)")
+                  }
+              }
+
+              print("GPU COMPUTE: PASS")
+              print("VERIFIED OUTPUTS: \(count)/\(count)")
+              print("RESULT: METAL COMPUTE EXECUTED SUCCESSFULLY")
+          } catch {
+              print("METAL ERROR: \(error)")
+              exit(3)
+          }
+          SWIFT
+
+      - name: Execute Metal GPU test
+        run: swift /tmp/MetalProbe.swift
+        
